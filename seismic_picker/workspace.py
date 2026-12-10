@@ -12,6 +12,7 @@ import json
 
 from .tracking import ProposalDetail
 from .waves import WaveLayer, WaveType
+from .presentation import normalized_palette
 
 
 @dataclass
@@ -108,6 +109,7 @@ class SessionLibrary:
     def __init__(self):
         self.entries: dict[Path,ShotSession]={}
         self.wave_types: dict[str,WaveType]={'0':WaveType()}
+        self.display_palette = normalized_palette(None)
 
     def add(self, files) -> list[Path]:
         added=[]
@@ -122,6 +124,7 @@ class SessionLibrary:
         target=Path(path).resolve()
         data={'schema_version':3, 'current':str(current) if current else None,
               'wave_types':{code:w.to_dict() for code,w in self.wave_types.items()},
+              'display_palette':self.display_palette,
               'sessions':[s.to_dict(target.parent) for s in self.entries.values()]}
         # Atomic write so an interrupted save does not corrupt the only session copy.
         temp=target.with_name(target.name+'.tmp')
@@ -138,6 +141,7 @@ class SessionLibrary:
         if data.get('schema_version') not in (2,3):
             raise ValueError('Неизвестный формат многосейсмограммного сеанса.')
         library=cls()
+        library.display_palette=normalized_palette(data.get('display_palette'))
         library.wave_types={str(k):WaveType.from_dict(v) for k,v in data.get('wave_types', {'0':WaveType().to_dict()}).items()}
         library.wave_types.setdefault('0',WaveType())
         for item in data['sessions']:

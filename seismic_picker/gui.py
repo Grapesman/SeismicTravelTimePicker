@@ -1,7 +1,9 @@
 """Tk/Matplotlib desktop UI. Original seismic traces; no rasterized picking."""
 from __future__ import annotations
 import copy
+import os
 import sys
+import traceback
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog, colorchooser
@@ -24,6 +26,7 @@ from .waves import WaveLayer, WaveType, wave_color, valid_code, rows_for_layer
 from .importer import read_pick_file, validate_pick_import
 from .hodograph import from_workspace, geometry_relation
 from .tooltips import ToolTip
+from .presentation import normalized_palette, inverted_palette, sample_at_time
 
 
 class PickerApp(tk.Tk):
@@ -44,6 +47,13 @@ class PickerApp(tk.Tk):
         except (tk.TclError, OSError):
             pass
         self.sessions = SessionLibrary()
+        # A selection is identified by file + wave + trace, never just X/time:
+        # different sources and wave codes may have overlapping coordinates.
+        self._selected_pick: tuple[Path, str, int] | None = None
+        self._selection_updating = False
+        self.seismic_coord_var = tk.StringVar(value='X: —  |  t: —')
+        self.hodo_mini_coord_var = tk.StringVar(value='X: —  |  t: —')
+        self.hodo_full_coord_var = tk.StringVar(value='X: —  |  t: —')
         self.current_path: Path | None = None
         self.workspace_path: Path | None = None
         self._switching = False
@@ -75,6 +85,7 @@ class PickerApp(tk.Tk):
         self._setting_visible = False
         self._pan_origin = None
         self._pan_active = False
+        self._pan_button = None
         self._hodo_point_lookup = {}
         self._hodo_drag = None
         self._hodo_hover = None
@@ -94,6 +105,7 @@ class PickerApp(tk.Tk):
         self._region_start = None
         self._region_patch = None
         self._region_origin = None
+        self._inline_editor = None
         self.full_xlim = None
         self.full_ylim = None
         self._make_ui()
@@ -110,6 +122,35 @@ class PickerApp(tk.Tk):
         self.protocol('WM_DELETE_WINDOW', self.on_close)
         if initial_file:
             self.after(200, lambda: self.load_file(initial_file))
+
+    def report_callback_exception(self, exc, val, tb):
+        """Keep the complete traceback for a transient Tk/Matplotlib GUI failure.
+
+        Tk's default handler merely writes to stderr (not visible in a Windows
+        --windowed EXE). Do not silently hide problems that apparently recover.
+        """
+        report=''.join(traceback.format_exception(exc,val,tb))
+        directory=Path(os.environ.get('PE_LOG_DIR', str(Path.home()/'PicEditor_logs')))
+        log_file=directory/'gui_errors.log'
+        try:
+            directory.mkdir(parents=True,exist_ok=True)
+            from logging.handlers import RotatingFileHandler
+            import logging
+            handler=RotatingFileHandler(log_file,maxBytes=1_000_000,backupCount=3,encoding='utf-8')
+            logger=logging.getLogger('pic_editor.gui_errors')
+            logger.setLevel(logging.ERROR)
+            logger.addHandler(handler)
+            try:logger.error('Необработанная ошибка интерфейса:\n%s',report)
+            finally:logger.removeHandler(handler);handler.close()
+        except OSError:
+            sys.stderr.write(report)
+        try:
+            self.info_var.set('Ошибка интерфейса; детали в '+str(log_file))
+            messagebox.showerror('Pic Editor: ошибка интерфейса',
+                'Возникла ошибка интерфейса. Работа могла восстановиться, но проблему необходимо проверить.\n\n'
+                f'{exc.__name__}: {val}\n\nЖурнал: {log_file}',parent=self)
+        except (tk.TclError, RuntimeError):
+            sys.stderr.write(report)
 
     def _make_ui(self) -> None:
         style = ttk.Style(self)
@@ -189,6 +230,8 @@ class PickerApp(tk.Tk):
         ttk.Label(viewbar,textvariable=self.gain_label_var,foreground='#475569').pack(side='left',padx=(1,2))
         ttk.Checkbutton(viewbar, text='AGC', variable=self.agc_var, command=self.request_redraw).pack(side='left', padx=8)
         ttk.Checkbutton(viewbar, text='Цвет', variable=self.color_var, command=self.request_redraw).pack(side='left')
+        ttk.Button(viewbar, text='Цвета ±…', command=self.edit_signal_palette).pack(side='left',padx=(8,2))
+        ttk.Button(viewbar, text='⇄ Поменять цвета ±', command=self.reverse_signal_palette).pack(side='left',padx=2)
         ttk.Checkbutton(viewbar, text='Проекции', variable=self.show_guides_var, command=self.request_redraw).pack(side='left',padx=8)
         ttk.Checkbutton(viewbar, text='Предупреждать о скачке',
                         variable=self.phase_warning_var).pack(side='left',padx=8)
@@ -205,7 +248,7 @@ class PickerApp(tk.Tk):
         ttk.Button(files_bar,text='▶',width=3,command=lambda:self.shift_file(1)).pack(side='left',padx=2)
         self.file_counter=ttk.Label(files_bar,text='0 / 0',foreground='#475569')
         self.file_counter.pack(side='left',padx=(8,0))
-        ttk.Label(files_bar,text='Колесо: XY · Shift+колесо: Y · Ctrl+колесо: X · ЛКМ по фону: перетаскивание',
+        ttk.Label(files_bar,text='Колесо: XY · Shift: Y · Ctrl: X · Средняя кнопка: горизонтальный сдвиг',
                   foreground='#64748b').pack(side='right',padx=(14,0))
 
         self.worktabs=ttk.Notebook(self)
@@ -224,6 +267,7 @@ class PickerApp(tk.Tk):
         self.ax = self.fig.add_axes([0.07,0.075,0.91,0.89])
         self.canvas = FigureCanvasTkAgg(self.fig, master=plot_frame)
         self.canvas.get_tk_widget().pack(side='top',fill='both',expand=True)
+        self._coordinate_overlay(self.canvas.get_tk_widget(),self.seismic_coord_var)
         self.canvas.mpl_connect('button_press_event', self.on_click)
         self.canvas.mpl_connect('motion_notify_event', self.on_motion)
         self.canvas.mpl_connect('button_release_event', self.on_release)
@@ -239,6 +283,7 @@ class PickerApp(tk.Tk):
         self.hodo_mini_ax=self.hodo_mini_fig.add_axes([.12,.18,.84,.75])
         self.hodo_mini_canvas=FigureCanvasTkAgg(self.hodo_mini_fig,master=hodo_frame)
         self.hodo_mini_canvas.get_tk_widget().pack(fill='x')
+        self._coordinate_overlay(self.hodo_mini_canvas.get_tk_widget(),self.hodo_mini_coord_var)
         ttk.Button(hodo_frame,text='⤢  Развернуть годограф',command=self.open_full_hodo).pack(anchor='e',pady=(2,0))
 
         self.hodo_full_fig=Figure(figsize=(10,7),dpi=100,facecolor='white')
@@ -247,6 +292,7 @@ class PickerApp(tk.Tk):
                    command=lambda:self.worktabs.select(0)).pack(anchor='w',padx=8,pady=5)
         self.hodo_full_canvas=FigureCanvasTkAgg(self.hodo_full_fig,master=self.hodo_page)
         self.hodo_full_canvas.get_tk_widget().pack(fill='both',expand=True)
+        self._coordinate_overlay(self.hodo_full_canvas.get_tk_widget(),self.hodo_full_coord_var)
         for canv,ax in [(self.hodo_mini_canvas,self.hodo_mini_ax),
                         (self.hodo_full_canvas,self.hodo_full_ax)]:
             canv.mpl_connect('button_press_event',lambda evt,c=canv,a=ax:self.hodo_press(evt,c,a))
@@ -279,8 +325,8 @@ class PickerApp(tk.Tk):
         ttk.Label(modes, text='Перетаскивание: переместить существующий пик',foreground='#64748b').pack(anchor='w')
         ttk.Label(modes, text='Правая кнопка: удалить точку',foreground='#64748b').pack(anchor='w')
         peak=ttk.LabelFrame(pick_page, text='Привязка к экстремуму',padding=7);peak.pack(fill='x',pady=(0,4))
-        ttk.Radiobutton(peak,text='Положительный пик (красный)',variable=self.pol_var,value='positive').pack(anchor='w')
-        ttk.Radiobutton(peak,text='Отрицательный пик (синий)',variable=self.pol_var,value='negative').pack(anchor='w')
+        ttk.Radiobutton(peak,text='Положительный экстремум (+)',variable=self.pol_var,value='positive').pack(anchor='w')
+        ttk.Radiobutton(peak,text='Отрицательный экстремум (−)',variable=self.pol_var,value='negative').pack(anchor='w')
         ttk.Radiobutton(peak,text='Оба варианта',variable=self.pol_var,value='both').pack(anchor='w')
         ttk.Checkbutton(peak,text='Только выбранная трасса (из таблицы)',variable=self.lock_trace_var).pack(anchor='w',pady=(5,0))
         row=ttk.Frame(peak); row.pack(fill='x',pady=(7,0))
@@ -343,6 +389,57 @@ class PickerApp(tk.Tk):
         status=ttk.Frame(self,padding=(10,5));status.pack(fill='x')
         ttk.Label(status,textvariable=self.info_var,foreground='#153c5a').pack(side='left')
         ttk.Label(status,textvariable=self.stats_var,foreground='#64748b').pack(side='right')
+
+    @staticmethod
+    def _coordinate_overlay(canvas_widget,variable):
+        """Persistent bottom-left position readout on each graph, not in the status bar."""
+        label=tk.Label(canvas_widget,textvariable=variable,bg='#102c43',fg='#ffffff',
+                       font=('Segoe UI',9),padx=8,pady=4,anchor='w',relief='solid',bd=0)
+        label.place(relx=.012,rely=.988,anchor='sw')
+        return label
+
+    def edit_signal_palette(self):
+        """User-selected wiggle-fill palette, independent of wave/pick colours."""
+        dialog=tk.Toplevel(self)
+        dialog.title('Палитра сейсмограммы: положительные / отрицательные')
+        dialog.geometry('420x215')
+        dialog.transient(self)
+        dialog.grab_set()
+        palette=normalized_palette(self.sessions.display_palette)
+        frame=ttk.Frame(dialog,padding=15);frame.pack(fill='both',expand=True)
+        ttk.Label(frame,text='Это цвета заливки сигнала, не инверсия амплитуд SEG-Y.',
+                  wraplength=380).pack(anchor='w',pady=(0,8))
+        for polarity,label in (('negative','Отрицательные (−)'),('positive','Положительные (+)')):
+            row=ttk.Frame(frame);row.pack(fill='x',pady=4)
+            ttk.Label(row,text=label,width=23).pack(side='left')
+            button=tk.Button(row,text=palette[polarity],bg=palette[polarity],width=14)
+            button.pack(side='left')
+            def choose(key=polarity,widget=button):
+                selected=colorchooser.askcolor(color=palette[key],parent=dialog,
+                                               title='Цвет сейсмического сигнала')[1]
+                if selected:
+                    palette[key]=selected
+                    widget.configure(bg=selected,text=selected)
+            button.configure(command=choose)
+        def save():
+            self._apply_signal_palette(palette)
+            dialog.destroy()
+        buttons=ttk.Frame(frame);buttons.pack(fill='x',pady=12)
+        ttk.Button(buttons,text='Отмена',command=dialog.destroy).pack(side='right',padx=4)
+        ttk.Button(buttons,text='Применить',style='Primary.TButton',command=save).pack(side='right',padx=4)
+        dialog.wait_window()
+
+    def _apply_signal_palette(self,palette):
+        new=normalized_palette(palette)
+        if self.sessions.display_palette==new:return
+        self.sessions.display_palette=new
+        self.unsaved_changes=True
+        if self.record:self._store_session()
+        self.request_redraw()
+        self.info_var.set('Цвета сейсмограммы обновлены; исходные амплитуды не изменены.')
+
+    def reverse_signal_palette(self):
+        self._apply_signal_palette(inverted_palette(self.sessions.display_palette))
 
     def _show_splash(self):
         """Non-blocking startup brand splash; does not affect data handling."""
@@ -407,6 +504,9 @@ class PickerApp(tk.Tk):
             self.draw_plot(keep_view=True)
             self.update_table()
             self.refresh_hodographs()
+            if self.result_window is not None and self.result_window.winfo_exists():
+                if hasattr(self,'_result_populate'):
+                    self._result_populate()
             self.info_var.set(f'Активная волна: {code} — {self.sessions.wave_types[code].name}.')
         self._refresh_wave_selector()
 
@@ -482,6 +582,49 @@ class PickerApp(tk.Tk):
         self.worktabs.select(self.hodo_page)
         self.after(70,self.refresh_hodographs)
 
+    def _select_pick(self, path: Path, wave: str, trace: int, *, redraw=True):
+        """One stable identity for synchronous highlighting in both views.
+
+        Highlight persists until another pick is selected, so it remains visible
+        while the user moves from the hodograph back to the seismic section.
+        """
+        key=(Path(path).resolve(),str(wave),int(trace))
+        changed=(key!=self._selected_pick)
+        self._selected_pick=key
+        if self.current_path==key[0] and self._active_wave()==key[1]:
+            self.selected_trace=key[2]
+            row=str(key[2])
+            if hasattr(self,'table') and self.table.exists(row):
+                self._selection_updating=True
+                try:
+                    self.table.selection_set(row)
+                    self.table.see(row)
+                finally:
+                    self._selection_updating=False
+        if redraw and changed:
+            if self.current_path==key[0] and self._active_wave()==key[1]:
+                self.draw_plot(keep_view=True)
+            self.refresh_hodographs()
+
+    def _seismic_hover_text(self,event) -> str:
+        rec=self.record
+        if rec is None or event.xdata is None or event.ydata is None:
+            return 'X: —  |  t: —'
+        x=float(event.xdata); t=float(event.ydata)
+        trace=int(np.argmin(np.abs(rec.receiver_x-x)))
+        header=rec.headers[trace]
+        # A confirmed pick wins over raw cursor coordinates if pointer is near it.
+        if self.state_model and trace in self.state_model.picks and event.x is not None and event.y is not None:
+            sample=self.state_model.picks[trace]
+            ty=rec.time_ms(trace,sample)
+            pts=[(header.rcv_x,ty)]
+            if self.display_x is not None:pts.append((self.display_x[trace,sample],ty))
+            pixels=self.ax.transData.transform(pts)
+            if np.min(np.hypot(pixels[:,0]-event.x,pixels[:,1]-event.y))<=14:
+                return (f'ПИК · RCV={header.rcv_id} · X={header.rcv_x:g} м · '
+                        f't={ty:.3f} мс · Wave={self._active_wave()}')
+        return f'Курсор · X={x:.2f} м · t={t:.3f} мс · RCV={header.rcv_id}'
+
     def refresh_hodographs(self):
         if not hasattr(self,'hodo_mini_ax'):return
         # Legacy v0.5 sessions did not persist trace geometry. Fill metadata lazily
@@ -512,6 +655,16 @@ class PickerApp(tk.Tk):
                         linewidth=2.0 if active else 1.2,alpha=1 if active else .75,
                         label=f'ПВ {curve.src_id} · {curve.wave} · {curve.path.name}' if not mini else None,
                         marker='o',markersize=4.5 if active else 2.8)
+            # Use path + wave + index, not nearby coordinates (different shot
+            # points and waves can share the same RCV X and travel time).
+            marked=self._selected_pick
+            for curve in series:
+                for p in curve.points:
+                    if marked!=(p.path,p.wave,p.trace_index):continue
+                    ax.scatter([p.rcv_x],[p.time_ms],s=350,c='#ffffff',
+                               edgecolors='#c8102e',linewidths=2.2,zorder=40)
+                    ax.scatter([p.rcv_x],[p.time_ms],s=115,c='#e11d48',
+                               edgecolors='#ffffff',linewidths=1.5,zorder=41)
             ax.set_xlabel('RCV X, м',fontsize=8 if mini else 11)
             ax.set_ylabel('Время, мс',fontsize=8 if mini else 11)
             ax.grid(True,linewidth=.5,alpha=.25)
@@ -552,6 +705,17 @@ class PickerApp(tk.Tk):
             self._hodo_drag=(hit,float(event.x),float(event.y),canvas,ax)
 
     def hodo_motion(self,event,canvas,ax):
+        coord_var=(self.hodo_mini_coord_var if canvas is self.hodo_mini_canvas
+                   else self.hodo_full_coord_var)
+        if event.inaxes is ax and event.xdata is not None and event.ydata is not None:
+            hit=self._hodo_hit(event,ax)
+            if hit is None:
+                coord_var.set(f'Курсор · X={event.xdata:.2f} м · t={event.ydata:.3f} мс')
+            else:
+                coord_var.set(f'ПИК · ПВ={hit.src_id} · X={hit.rcv_x:g} м · '
+                              f't={hit.time_ms:.3f} мс · Wave={hit.wave}')
+        else:
+            coord_var.set('X: —  |  t: —')
         if self._hodo_drag is None or self._hodo_drag[3] is not canvas:return
         hit=self._hodo_drag[0]
         if event.ydata is not None:
@@ -582,6 +746,7 @@ class PickerApp(tk.Tk):
             if new!=original and self._approve_pick(trace,new):
                 self._snapshot()
                 self.state_model.set_pick(trace,new)
+                self._selected_pick=(self.current_path,point.wave,trace)
                 self._changes(f'Пик исправлен на годографе и сейсмограмме: t={self.record.time_ms(trace,new):.3f} мс')
         else:
             # Highlight the relevant receiver and time on the seismic plot.
@@ -593,6 +758,7 @@ class PickerApp(tk.Tk):
             self.canvas.draw_idle()
             self.worktabs.select(0)
             self.info_var.set(f'Выбран пик на сейсмограмме: ПВ {point.src_id}, Wave={point.wave}, X={point.rcv_x:g} м')
+        self._select_pick(point.path,point.wave,point.trace_index)
 
     def _auto_propose_if_enabled(self):
         if not self.auto_interp_var.get() or not self.state_model or len(self.state_model.picks)<2:return
@@ -670,7 +836,9 @@ class PickerApp(tk.Tk):
           'Проследить фазу':'Предложить промежуточные пики по согласованной форме сигнала; их нужно подтвердить.',
           'Сброс масштаба':'Показать весь временной и пространственный диапазон SGY.',
           'AGC':'Автоматически выравнивать усиление амплитуд по времени.',
-          'Цвет':'Включить/выключить красно-синюю заливку сейсмических амплитуд.',
+          'Цвет':'Включить/выключить цветную заливку амплитуд: минус красный, плюс синий по умолчанию.',
+          'Цвета ±':'Установить произвольные цвета положительной и отрицательной полуволны.',
+          'Поменять цвета ±':'Поменять местами цвета знаков (+/−) без изменения амплитуд SEG-Y.',
           'Проекции':'Показать/скрыть горизонтальные линии от пика к оси приёмника.',
           'Предупреждать о скачке':'Запрашивать подтверждение при подозрительной смене фазы.',
           '+ Волна':'Создать новую волну с собственным кодом, названием и цветами.',
@@ -969,9 +1137,9 @@ class PickerApp(tk.Tk):
             self.ax.axvline(x[i],color='#64748b',linewidth=.48,alpha=.45,zorder=0)
             if self.color_var.get():
                 self.ax.fill_betweenx(t,x[i],wavex,where=self.display_signals[i]>0,
-                    color='#f43f51',alpha=.49,linewidth=0,zorder=1)
+                    color=self.sessions.display_palette['positive'],alpha=.49,linewidth=0,zorder=1)
                 self.ax.fill_betweenx(t,x[i],wavex,where=self.display_signals[i]<0,
-                    color='#2222bb',alpha=.57,linewidth=0,zorder=1)
+                    color=self.sessions.display_palette['negative'],alpha=.57,linewidth=0,zorder=1)
             self.ax.plot(wavex,t,color='#101828',linewidth=.62,zorder=2,antialiased=True)
         # Inactive waves remain visible, but cannot be modified accidentally.
         session=self.sessions.entries.get(self.current_path)
@@ -1012,6 +1180,19 @@ class PickerApp(tk.Tk):
                 self.ax.scatter([x[i]],[yy_i],s=17,c=wave.line_color,edgecolors='white',linewidths=.5,zorder=14)
                 if i in warnings:
                     self.ax.scatter([x[i]],[yy_i],s=82,facecolors='none',edgecolors='#f28c28',linewidths=1.8,zorder=15)
+            # Persistent red highlight. Identity is (file, wave, receiver index),
+            # not coordinates, to avoid marking other shots/wave types.
+            selected=self._selected_pick
+            if selected and selected[:2]==(self.current_path,self._active_wave()):
+                idx=selected[2]
+                if idx in state.picks:
+                    sample=state.picks[idx]
+                    yy_i=rec.time_ms(idx,sample)
+                    for xx_i in (self.display_x[idx,sample],x[idx]):
+                        self.ax.scatter([xx_i],[yy_i],s=330,c='#ffffff',
+                                        edgecolors='#b91c1c',linewidths=2.4,zorder=50)
+                        self.ax.scatter([xx_i],[yy_i],s=110,c='#e11d48',
+                                        edgecolors='#ffffff',linewidths=1.1,zorder=51)
         margin=step*1.5
         bounds=(float(x.min()-margin),float(x.max()+margin))
         all_t=[rec.time_ms(i,rec.n_samples-1) for i in range(rec.n_traces)]
@@ -1053,6 +1234,10 @@ class PickerApp(tk.Tk):
         self._store_session()
         self.draw_plot(keep_view=True)
         self.refresh_hodographs()
+        # A detached results table may be open while the original picks change.
+        if self.result_window is not None and self.result_window.winfo_exists():
+            if hasattr(self,'_result_populate'):
+                self._result_populate()
 
     def _radius_ms(self) -> float:
         try:
@@ -1157,6 +1342,7 @@ class PickerApp(tk.Tk):
         k=int(np.argmin(ds))
         if ds[k]>11:return False
         self.dragging_trace=int(xy[k][0])
+        self._select_pick(self.current_path,self._active_wave(),self.dragging_trace)
         self.drag_press_y=event.y
         self.drag_active=False
         self._motion_last=None
@@ -1167,9 +1353,10 @@ class PickerApp(tk.Tk):
         return True
 
     def on_release(self,event):
-        if self._pan_origin is not None:
+        if self._pan_origin is not None and event.button==self._pan_button:
             self._pan_origin=None
             self._pan_active=False
+            self._pan_button=None
             return
         if self._region_start is not None:
             x0,y0=self._region_start
@@ -1217,6 +1404,7 @@ class PickerApp(tk.Tk):
             self._snapshot()
             self.state_model.set_pick(trace, nearest)
             self.selected_trace=trace
+            self._selected_pick=(self.current_path,self._active_wave(),trace)
             self._changes(f'Пик приёмника {self.record.headers[trace].rcv_id} перенесён: '
                           f'{self.record.time_ms(trace, nearest):.2f} мс')
         except ValueError as exc:
@@ -1224,37 +1412,95 @@ class PickerApp(tk.Tk):
             self.canvas.draw_idle()
 
     def edit_table_pick(self,event):
+        """Edit *the time cell itself*, rather than a detached approximate-pick dialog."""
         if not self.record or not self.state_model:return
-        selected=self.table.selection()
-        if not selected:return
-        i=int(selected[0])
-        current=self.state_model.picks.get(i)
-        if current is None:
-            messagebox.showinfo('Редактирование','Чтобы поставить новый пик, нажмите на волну на графике.')
-            return
-        from tkinter import simpledialog
-        value=simpledialog.askfloat('Изменить время',
-            f'Приёмник №{self.record.headers[i].rcv_id}\n'
-            'Введите приблизительное время в '+self.unit_var.get()+'.\n'
-            'Значение будет привязано к ближайшему экстремуму:',
-            initialvalue=(self.record.time_ms(i,current)*(1000 if self.unit_var.get()=='мкс' else 1)),parent=self)
-        if value is None:return
-        if self.unit_var.get()=='мкс':value/=1000
-        guess=int(round((value-self.record.headers[i].delay_ms)*1000/self.record.dt_us))
-        radius=int(round(self._radius_ms()*1000/self.record.dt_us))
-        peak=extrema(self.display_signals[i], guess-radius, guess+radius, self.pol_var.get())
-        if not len(peak):
-            messagebox.showwarning('Нет экстремума','Рядом с указанным временем нужный экстремум не найден.');return
-        s=int(peak[np.argmin(abs(peak-guess))])
-        if s==current or not self._approve_pick(i,s):return
-        self._snapshot();self.state_model.set_pick(i,s);self.selected_trace=i
-        self._changes(f'Время приёмника {self.record.headers[i].rcv_id} изменено')
+        row=self.table.identify_row(event.y)
+        if not row or self.table.identify_column(event.x)!='#3':return
+        self._start_time_editor(self.table,row,'time',int(row),self._active_wave())
+
+    def _edit_pick_time(self, code: str, trace: int, time_ms: float) -> bool:
+        """Commit a table time to its nearest REAL sample, preserving geometry.
+
+        Unlike mouse snapping, explicit time input is not forced to an extremum.
+        A true arbitrary sub-sample timestamp would be fictional for this SEG-Y.
+        """
+        if self.record is None or self.state_model is None:return False
+        sample=sample_at_time(self.record,trace,time_ms)
+        if code!=self._active_wave():
+            self.switch_wave(code)
+        if self.state_model.picks.get(trace)==sample:
+            self._select_pick(self.current_path,code,trace)
+            return True
+        if not self._approve_pick(trace,sample):return False
+        self._snapshot()
+        self.state_model.set_pick(trace,sample)
+        self._selected_pick=(self.current_path,code,trace)
+        self.selected_trace=trace
+        self._changes('Время исправлено в таблице: '
+                      f'RCV={self.record.headers[trace].rcv_id}, '
+                      f't={self.record.time_ms(trace,sample):.3f} мс '
+                      '(ближайший отсчёт SEG-Y).')
+        self._select_pick(self.current_path,code,trace,redraw=False)
+        return True
+
+    def _start_time_editor(self, tree, row: str, column: str, trace: int, wave: str):
+        """Inline ttk.Entry over the clicked Treeview time cell (ms or microseconds)."""
+        if self._inline_editor is not None:
+            try:self._inline_editor.destroy()
+            except tk.TclError:pass
+            self._inline_editor=None
+        if not tree.exists(row):return
+        bounds=tree.bbox(row,column)
+        if not bounds:return
+        x,y,width,height=bounds
+        if width < 20:return
+        editor=ttk.Entry(tree,font=('Segoe UI',10))
+        self._inline_editor=editor
+        editor.place(x=x,y=y,width=width,height=height)
+        sample=(self.state_model.picks.get(trace) if wave==self._active_wave()
+                else self.sessions.entries[self.current_path].layer(wave).picks.get(trace))
+        if sample is not None:
+            time=self.record.time_ms(trace,sample)
+            editor.insert(0,self._time_display(time))
+        editor.select_range(0,'end')
+        editor.focus_set()
+        finished=False
+
+        def finish(commit):
+            nonlocal finished
+            if finished:return
+            finished=True
+            raw=editor.get().strip()
+            try:editor.destroy()
+            except tk.TclError:pass
+            if self._inline_editor is editor:self._inline_editor=None
+            if not commit:return
+            try:
+                if not raw:raise ValueError('Введите время прихода, а не пустое значение.')
+                entered=float(raw.replace(',','.'))
+                ms=entered/1000 if self.unit_var.get()=='мкс' else entered
+                self._edit_pick_time(wave,trace,ms)
+            except (ValueError,TypeError) as exc:
+                messagebox.showerror('Некорректное время',str(exc),parent=self)
+
+        editor.bind('<Return>',lambda _e:finish(True))
+        editor.bind('<Escape>',lambda _e:finish(False))
+        # FocusOut is not an implicit save: a click elsewhere cancels editing.
+        editor.bind('<FocusOut>',lambda _e:finish(False))
 
     def on_click(self,event):
         if not self.record or not self.state_model or event.inaxes is not self.ax:
             return
+        # Middle button (press wheel) pans *horizontally only*. Left-click on
+        # an empty area never starts a pan or places an accidental pick.
+        if event.button==2:
+            self._pan_origin=(event.x,event.y,tuple(self.ax.get_xlim()),tuple(self.ax.get_ylim()))
+            self._pan_button=2
+            self._pan_active=False
+            return
         if event.button==1 and 'space' in str(event.key or '').lower():
             self._pan_origin=(event.x,event.y,tuple(self.ax.get_xlim()),tuple(self.ax.get_ylim()))
+            self._pan_button=1
             self._pan_active=False
             return
         if event.button==1 and event.key and 'shift' in str(event.key).lower():
@@ -1277,14 +1523,13 @@ class PickerApp(tk.Tk):
                 return
             found=self._nearest_visual_peak(event)
             if found is None:
-                self._pan_origin=(event.x,event.y,tuple(self.ax.get_xlim()),tuple(self.ax.get_ylim()))
-                self._pan_active=False
-                self.info_var.set('Перетащите пустой участок мышью для перемещения графика.')
+                self.info_var.set('Пик не найден. Зажмите колесо мыши для горизонтального сдвига; пробел+ЛКМ — произвольный сдвиг.')
                 return
             i,s=found
             if not self._approve_pick(i,s):return
             self._snapshot();self.state_model.set_pick(i,s)
             self.selected_trace=i
+            self._selected_pick=(self.current_path,self._active_wave(),i)
             h=self.record.headers[i];travel=self.record.time_ms(i,s)
             self._changes(f'Пик: приёмник {h.rcv_id}, X={h.rcv_x:g} м, t={travel:.3f} мс, отсчёт {s}')
             self._auto_propose_if_enabled()
@@ -1292,6 +1537,10 @@ class PickerApp(tk.Tk):
             messagebox.showerror('Параметры пика',str(e))
 
     def on_motion(self,event):
+        if self.record and event.inaxes is self.ax and event.xdata is not None:
+            self.seismic_coord_var.set(self._seismic_hover_text(event))
+        else:
+            self.seismic_coord_var.set('X: —  |  t: —')
         if self._pan_origin is not None and event.inaxes is self.ax:
             px,py,xlim,ylim=self._pan_origin
             if event.x is not None and event.y is not None:
@@ -1299,7 +1548,8 @@ class PickerApp(tk.Tk):
                 if self._pan_active:
                     # Pixel translation maps into the current data viewport.
                     dx=-(event.x-px)*(xlim[1]-xlim[0])/max(self.ax.bbox.width,1)
-                    dy=-(event.y-py)*(ylim[1]-ylim[0])/max(self.ax.bbox.height,1)
+                    dy=(0.0 if self._pan_button==2 else
+                        -(event.y-py)*(ylim[1]-ylim[0])/max(self.ax.bbox.height,1))
                     self.ax.set_xlim(xlim[0]+dx,xlim[1]+dx)
                     self.ax.set_ylim(ylim[0]-dy,ylim[1]-dy)
                     self.canvas.draw_idle()
@@ -1453,23 +1703,43 @@ class PickerApp(tk.Tk):
         area.rowconfigure(0,weight=1);area.columnconfigure(0,weight=1)
         show_all=tk.BooleanVar(value=False)
         def populate():
+            if not tree.winfo_exists():return
+            # Re-read models: _store_session replaces the active WaveLayer, so
+            # holding the original layer references produces a stale table.
+            self._store_session()
+            current_session=self.sessions.entries.get(self.current_path)
+            if current_session is None:return
+            current_layers=[(code,layer) for code,layer in current_session.wave_layers.items()
+                            if layer.picks or (show_all.get() and code==self._active_wave())]
             tree.heading('Traveltime',text='Traveltime, '+self.unit_var.get())
             for child in tree.get_children():tree.delete(child)
-            for code,layer in layers:
+            for code,layer in current_layers:
                 for i,h in enumerate(self.record.headers):
                     if i not in layer.picks and not show_all.get():continue
                     tt=self.record.time_ms(i,layer.picks[i]) if i in layer.picks else None
                     values=(h.src_id,f'{h.src_x:g}',0,h.rcv_id,f'{h.rcv_x:g}',0,
                             self._time_display(tt) if tt is not None else '',code)
-                    tree.insert('','end',values=values,
+                    tree.insert('','end',iid=f'{code}:{i}',values=values,
                                 tags=('warning',) if code==self._active_wave() and i in warnings else ())
+        def result_double_click(event):
+            if tree.identify_column(event.x)!='#7':return
+            row=tree.identify_row(event.y)
+            if not row or ':' not in row:return
+            wave,index=row.rsplit(':',1)
+            self._start_time_editor(tree,row,'Traveltime',int(index),wave)
+        tree.bind('<Double-1>',result_double_click)
+        ttk.Label(unit_bar,text='Двойной щелчок по Traveltime — ввод точного времени',
+                  foreground='#1b5677').pack(side='left',padx=(14,0))
         self._result_populate=populate
         populate()
         foot=ttk.Frame(window,padding=(14,12));foot.pack(fill='x')
         ttk.Checkbutton(foot,text='Показывать все приёмники',variable=show_all,
                         command=populate).pack(side='left')
         def copy_table():
-            rows=[row for code,layer in layers for row in rows_for_layer(self.record,layer,code,all_traces=show_all.get())]
+            self._store_session()
+            current_layers=[(code,layer) for code,layer in self.sessions.entries[self.current_path].wave_layers.items()
+                            if layer.picks or (show_all.get() and code==self._active_wave())]
+            rows=[row for code,layer in current_layers for row in rows_for_layer(self.record,layer,code,all_traces=show_all.get())]
             from .picking import _format
             header=list(keys)
             header[6]='Traveltime_us' if self.unit_var.get()=='мкс' else 'Traveltime_ms'
@@ -1515,12 +1785,15 @@ class PickerApp(tk.Tk):
                                         f'  •  ⚠ {len(warnings)}  •  слабых: {low}')
 
     def select_table_row(self,event):
+        if self._selection_updating:return
         selected=self.table.selection()
         if selected:
             self.selected_trace=int(selected[0])
             if self.record:
                 h=self.record.headers[self.selected_trace]
                 self.info_var.set(f'Выбран приёмник №{h.rcv_id}, X={h.rcv_x:g} м')
+                if self.state_model and self.selected_trace in self.state_model.picks:
+                    self._select_pick(self.current_path,self._active_wave(),self.selected_trace)
 
     def save_workspace(self):
         """Save all opened files' picks, pending proposals and zoom in one JSON."""
@@ -1640,17 +1913,25 @@ class PickerApp(tk.Tk):
         messagebox.showinfo('Pic Editor — краткая инструкция',
             '1. Откройте SGY (один или несколько) и выберите нужную сейсмограмму вверху.\n'
             '2. Колесо — зум XY, Shift+колесо — только время Y, Ctrl+колесо — только X.\n'
-            '   ЛКМ на пустом поле + протягивание — перемещение; Shift+протягивание — рамка зума.\n'
+            '   Зажатое колесо (средняя кнопка) — горизонтальный сдвиг; пробел+ЛКМ — произвольный сдвиг.\n'
+            '   Shift+ЛКМ — рамка увеличения. ЛКМ по пустому полю не перемещает график.\n'
+            '   Цвета сигнала по умолчанию: минус красный, плюс синий. «Цвета ±» — палитра,\n'
+            '   «Поменять цвета ±» — инверсия цветов (не амплитуд).\n'
             '3. «+ Волна» создаёт тип волны с кодом, названием и цветами.\n'
             '   Выберите волну и отмечайте соответствующие пики на трассах.\n'
             '4. «⚙ Настройки пикирования» открывает параметры и автоинтерполяцию.\n'
             '   Предложения требуют подтверждения — только тогда они попадают в экспорт.\n'
             '5. Справа годограф всех SGY: точку можно выбрать или перетащить по времени.\n'
-            '   «Развернуть годограф» откроет его во второй вкладке.\n'
+            '   «Развернуть годограф» откроет его во второй вкладке. Выбранный пик подсвечивается\n'
+            '   большим красным маркером на сейсмограмме и обоих годографах.\n'
             '6. «Рассчитать» показывает таблицу. «Общий TXT» сохраняет все волны и SGY.\n'
+            '   Дважды щёлкните время в боковой таблице или окне расчёта, введите значение\n'
+            '   и нажмите Enter. Время округляется до ближайшего реального отсчёта SEG-Y.\n'
             '   Время в TXT всегда в миллисекундах, поле Wave — выбранный код.\n'
             '7. «Импорт TXT» восстанавливает пики после проверки SGY и геометрии.\n'
             '   «Сохранить проект» сохраняет всё в JSON-сеансе.\n\n'
+            '8. При ошибках интерфейса сохраняется журнал ~/PicEditor_logs/gui_errors.log\n'
+            '   (или в папке PE_LOG_DIR, если задана).\n\n'
             'Наведение на кнопки показывает подсказки. Исходные SGY не изменяются.')
 
 
